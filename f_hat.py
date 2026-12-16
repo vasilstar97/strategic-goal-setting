@@ -73,7 +73,7 @@ def iou_score(precision: float, recall: float) -> float:
 class FHatEvaluator:
     def __init__(self, catalog: Sequence[dict], *, model: str | None = None,
                  temperature: float = 0, api_key: str | None = None,
-                 base_url: str | None = None):
+                 base_url: str | None = None, prompt_schema: bool = False):
         load_dotenv(Path(__file__).with_name(".env"), override=False)
         self.catalog = tuple({"id": item["id"], "name": item["name"],
                               "unit": item.get("unit")} for item in catalog)
@@ -85,17 +85,26 @@ class FHatEvaluator:
         key = api_key or os.getenv("ROUTERAI_API_KEY")
         if not key or key == "your_api_key_here":
             raise ValueError("Задайте ROUTERAI_API_KEY в .env или окружении")
-        self._judge = ChatOpenAI(
+        self.prompt_schema = prompt_schema
+        self._rubric = RUBRIC
+        llm = ChatOpenAI(
             model=self.model, base_url=self.base_url, api_key=key,
             temperature=temperature, timeout=90, max_retries=2,
             use_responses_api=False,
-        ).with_structured_output(CoverageEvidence, method="json_schema", strict=True)
+        )
+        if prompt_schema:
+            from langchain_core.output_parsers import PydanticOutputParser
+            parser = PydanticOutputParser(pydantic_object=CoverageEvidence)
+            self._rubric += "\nТолько JSON без пояснений.\n" + parser.get_format_instructions()
+            self._judge = llm | parser
+        else:
+            self._judge = llm.with_structured_output(CoverageEvidence, method="json_schema", strict=True)
 
     def metadata(self) -> dict:
         """Reproducibility metadata; deliberately excludes credentials."""
         return {"version": EVALUATOR_VERSION, "model": self.model,
                 "base_url": self.base_url, "temperature": self.temperature,
-                "rubric": RUBRIC, "rubric_sha256": sha256(RUBRIC.encode()).hexdigest(),
+                "rubric": self._rubric, "rubric_sha256": sha256(self._rubric.encode()).hexdigest(),
                 "response_schema": CoverageEvidence.model_json_schema()}
 
     def evaluate(self, goal: str, task: str, vector: Sequence[int]) -> CoverageEstimate:
@@ -108,7 +117,7 @@ class FHatEvaluator:
                                     assessments=[], reason="Пустой набор: измерителей нет.")
         payload = {"цель a": goal, "задача b": task, "показатели": selected}
         evidence = self._judge.invoke([
-            ("system", RUBRIC), ("human", json.dumps(payload, ensure_ascii=False))
+            ("system", self._rubric), ("human", json.dumps(payload, ensure_ascii=False))
         ])
         ids = [row.indicator_id for row in evidence.assessments]
         if len(ids) != len(selected) or set(ids) != {item["id"] for item in selected}:
